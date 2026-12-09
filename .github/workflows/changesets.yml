@@ -1,0 +1,167 @@
+# REPO-OWN workflow: hand-maintained here, never rendered by the sweep.
+#
+# Runs on every push to main, one run at a time, and does exactly one of:
+#   - changesets pending: opens or updates the Version Packages PR
+#     (changesets/action, as the PR-automation App), which consumes them,
+#     sets package.json's version and writes CHANGELOG.md. The App's
+#     REST-merge pass in auto-rebase-prs.yml merges it once green.
+#   - none pending and package.json's version has no release yet: builds,
+#     attests and publishes release v<version>. Creating the release
+#     creates the tag on this merge commit, as the App, the only actor the
+#     release-tags ruleset lets create a v* tag.
+#   - otherwise: nothing.
+#
+# A Dependabot merge carries no changeset (changeset-check.yml skips
+# Dependabot's PRs), so before the action runs, a patch changeset is
+# written into the working tree when a Dependabot PR merged since the last
+# version change and nothing else is pending. The action reads changesets
+# from disk, so the Version Packages PR picks it up; `changeset version`
+# consumes it, so it never reaches a commit.
+name: changesets
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changesets
+  cancel-in-progress: false
+
+jobs:
+  changesets:
+    name: changesets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Mint App installation token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Installs the pnpm version package.json's packageManager pins.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Skipped while the current version awaits its release, so the run
+      # after a Version Packages merge publishes rather than versions again.
+      # "Since the last version change" is the first-parent history after
+      # the newest commit whose diff against its first parent touched
+      # package.json's version line.
+      - name: Add a patch changeset for unreleased Dependabot merges
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version package.json)"
+          if ! gh release view "v${version}" --repo "$REPO" > /dev/null 2>&1; then
+            echo "v${version} has no release yet; nothing to add."
+            exit 0
+          fi
+          if grep -lE '^[^:]+: (patch|minor|major)$' .changeset/*.md > /dev/null 2>&1; then
+            echo "A non-empty changeset is already pending; nothing to add."
+            exit 0
+          fi
+          base="$(git log --first-parent --diff-merges=first-parent --format=%H -n 1 -G '"version":' -- package.json)"
+          if [ -n "$base" ]; then
+            range="${base}..HEAD"
+          else
+            range="HEAD"
+          fi
+          prs=""
+          for sha in $(git rev-list --first-parent --merges "$range"); do
+            pr="$(gh api "repos/${REPO}/commits/${sha}/pulls" \
+              --jq '[.[] | select(.user.login == "dependabot[bot]")][0].number // empty')"
+            if [ -n "$pr" ]; then
+              prs="${prs} #${pr}"
+            fi
+          done
+          if [ -z "$prs" ]; then
+            echo "No Dependabot merge since the last version change."
+            exit 0
+          fi
+          name="$(jq -r .name package.json)"
+          printf -- '---\n%s: patch\n---\n\nDependency updates:%s\n' "$name" "$prs" > .changeset/dependabot-updates.md
+          echo "Added a patch changeset for Dependabot merges:${prs}"
+
+      - name: Open or update the Version Packages PR
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          create-github-releases: false
+          push-git-tags: false
+
+      # The checks the tag-push release enforced, kept for this path: the
+      # commit is a merge commit on main's first-parent history, and the
+      # release is named after package.json's version.
+      - name: Decide whether to release
+        id: release
+        if: steps.changesets.outputs.has-changesets == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version package.json)"
+          if gh release view "v${version}" --repo "$REPO" > /dev/null 2>&1; then
+            echo "Release v${version} already exists; nothing to release."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-list --first-parent --merges origin/main | grep -xF "$GITHUB_SHA" > /dev/null; then
+            echo "::error::${GITHUB_SHA} is not a merge commit on main's first-parent history; not releasing v${version}." >&2
+            exit 1
+          fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Package release asset
+        if: steps.release.outputs.needed == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p .release
+          asset=".release/pnpm-changesets-test-${TAG}.tgz"
+          tar -czf "$asset" package.json README.md
+          echo "asset_path=${asset}" >> "$GITHUB_ENV"
+
+      - name: Generate build provenance attestation
+        if: steps.release.outputs.needed == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.asset_path }}
+
+      - name: Create GitHub Release with asset
+        if: steps.release.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          gh release create "$TAG" "$asset_path" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes
