@@ -1039,14 +1039,25 @@ jobs:
           # rebase, the rebased head) as the merge `sha` makes the merge
           # reject (409) if the head moved since -- closing the window
           # between reading the checks and merging.
+          # The changesets Version Packages PR is the one other candidate:
+          # authored by the PR-automation App on changeset-release/main,
+          # with an App-authored head commit. Its diff is checked below,
+          # before any merge, to hold only a version bump (the fifth field
+          # marks it "version").
           mapfile -t CANDIDATES < <(echo "$PRS_JSON" | jq -r '
             .data.repository.pullRequests.nodes[]
             | select(.isDraft == false)
             | select([.labels.nodes[].name] | index("do-not-merge") | not)
-            | select(.author.login == "dependabot")
-            | select((.commits.nodes[0].commit.author.user.login // "") == "dependabot[bot]")
+            | (if (.author.login == "dependabot")
+                  and ((.commits.nodes[0].commit.author.user.login // "") == "dependabot[bot]")
+                then "dependabot"
+                elif (.author.login == "thevoskamps-pr-automations")
+                  and (.headRefName == "changeset-release/main")
+                  and ((.commits.nodes[0].commit.author.user.login // "") == "thevoskamps-pr-automations[bot]")
+                then "version"
+                else empty end) as $kind
             | select((.commits.nodes[0].commit.statusCheckRollup.state // "") == "SUCCESS")
-            | "\(.number)\t\(.headRepositoryOwner.login)\t\(.headRefOid)\t\(.headRefName)"
+            | "\(.number)\t\(.headRepositoryOwner.login)\t\(.headRefOid)\t\(.headRefName)\t\($kind)"
           ')
 
           if [ "${#CANDIDATES[@]}" -eq 0 ]; then
@@ -1059,12 +1070,43 @@ jobs:
             HEAD_OWNER=$(echo "$line" | cut -f2)
             HEAD_OID=$(echo "$line" | cut -f3)
             HEAD_REF=$(echo "$line" | cut -f4)
+            KIND=$(echo "$line" | cut -f5)
 
             # Same-repo only; we cannot merge fork PRs with this token and
             # Dependabot PRs are same-repo anyway.
             if [ "$HEAD_OWNER" != "$OWNER" ]; then
               echo "PR #$PR_NUMBER: skipping (head is a fork: $HEAD_OWNER)"
               continue
+            fi
+
+            # A Version Packages PR merges with review waived only when its
+            # diff is a version bump and nothing else: package.json changes
+            # only its "version" line, CHANGELOG.md changes freely, and
+            # every other file is a removed .changeset/*.md. Anything else
+            # leaves it for a human. A failed read skips just this PR.
+            if [ "$KIND" = "version" ]; then
+              if ! PR_FILES=$(gh api "repos/${OWNER}/${NAME}/pulls/${PR_NUMBER}/files" --paginate --slurp); then
+                echo "PR #$PR_NUMBER: could not list files (transient API error); leaving for the next sweep."
+                continue
+              fi
+              VERSION_ONLY=$(echo "$PR_FILES" | jq '
+                [ .[][]
+                  | if .filename == "CHANGELOG.md" then true
+                    elif .filename == "package.json" then
+                      (.status == "modified")
+                      and ((.patch // "") | split("\n")
+                        | map(select(test("^[-+]") and (test("^(\\+\\+\\+|---)") | not)))
+                        | (length == 2)
+                          and all(test("^[-+]\\s*\"version\": \"[0-9]+\\.[0-9]+\\.[0-9]+\",?$")))
+                    elif (.filename | test("^\\.changeset/[^/]+\\.md$")) then
+                      .status == "removed"
+                    else false end ]
+                | (length > 0) and all')
+              if [ "$VERSION_ONLY" != "true" ]; then
+                echo "PR #$PR_NUMBER: Version Packages PR changes more than the version bump; leaving for a human."
+                continue
+              fi
+              echo "PR #$PR_NUMBER: Version Packages PR diff is a version bump only."
             fi
 
             # A fetch failure here must NOT be swallowed: the ancestry test

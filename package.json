@@ -1,0 +1,15 @@
+{
+  "name": "pnpm-changesets-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Throwaway repo testing changesets-driven releases for gh-repo-config.",
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "@changesets/cli": "3.1.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.14.0"
+}

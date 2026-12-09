@@ -1,0 +1,113 @@
+# REPO-OWN workflow: hand-maintained here, never rendered by the sweep.
+#
+# Every pull request to main carries a changeset, so the changesets
+# workflow on main can compute the next version. When a pull request adds
+# none, this workflow commits a patch changeset to its branch as the
+# PR-automation App. An App push triggers `pull_request` workflows, so the
+# required checks run again on the new head, and this workflow then finds
+# the changeset and passes. An author who wants minor or major adds their
+# own changeset, and this workflow leaves the pull request alone.
+#
+# Skipped:
+#   - Dependabot's pull requests: a push from anyone else stops Dependabot
+#     managing the PR and fails auto-rebase-prs.yml's Dependabot author
+#     gate, so they would never merge unattended. The changesets workflow
+#     covers them on main instead.
+#   - The changesets Version Packages PR (branch changeset-release/main,
+#     opened by the App), which consumes changesets rather than adding one.
+#
+# A pull request from a fork, which the App cannot push to, fails instead.
+name: changeset-check
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: changeset-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changeset:
+    name: changeset
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !(github.event.pull_request.head.ref == 'changeset-release/main' &&
+        github.event.pull_request.user.login == 'thevoskamps-pr-automations[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # Reads the PR's file list through the API, so nothing from the PR
+      # head runs while the App token is in scope.
+      - name: Look for an added changeset
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          added="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate \
+            --jq '.[] | select(.status == "added" and (.filename | test("^\\.changeset/[^/]+\\.md$")) and .filename != ".changeset/README.md") | .filename')"
+          if [ -n "$added" ]; then
+            printf 'Changeset present:\n%s\n' "$added"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changeset in PR #${PR_NUMBER}."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fail a fork pull request with no changeset
+        if: >-
+          steps.look.outputs.found == 'false' &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This pull request adds no changeset, and a fork cannot be pushed to. Add one with: pnpm changeset"
+          exit 1
+
+      - name: Mint App installation token
+        id: app-token
+        if: >-
+          steps.look.outputs.found == 'false' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Check out the pull request branch
+        if: steps.app-token.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      # The title is untrusted; it reaches the file only through printf.
+      # The push is a plain fast-forward, so it fails rather than clobber a
+      # commit the author pushed meanwhile, and the next run retries.
+      - name: Commit a patch changeset
+        if: steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          name="$(jq -r .name package.json)"
+          file=".changeset/pr-${PR_NUMBER}-patch.md"
+          printf -- '---\n%s: patch\n---\n\n%s\n' "$name" "$PR_TITLE" > "$file"
+          user_id="$(gh api "users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add "$file"
+          git commit -m "Add patch changeset for #${PR_NUMBER}"
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
