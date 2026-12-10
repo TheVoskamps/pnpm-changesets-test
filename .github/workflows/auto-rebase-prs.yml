@@ -59,6 +59,11 @@ on:
     # green with no event firing at all. A tick re-enumerates fresh
     # state and picks up whatever those runs skipped.
     #
+    # The entries below are the DEFAULT schedule. An org's
+    # `auto-rebase-schedule` key in its gh-repo-config.json replaces them,
+    # one `- cron:` entry per item of that key, in order; the rest of this
+    # comment describes the default.
+    #
     # Why the entries differ: a tick does seconds of work and is billed
     # a whole minute -- `*/20 * * * *` is 2,160 ticks per repo per
     # month, 406 billable minutes in a measured 3.7-day window for 103
@@ -74,8 +79,8 @@ on:
     #
     # DST CHOICE (applies to the weekday window): UNION OF PDT AND PST,
     # i.e. slight over-coverage rather than a single-offset anchor.
-    # GitHub cron is UTC-only with no timezone support, so a Pacific
-    # window drifts an hour across DST and something has to give.
+    # These entries set no `timezone`, so GitHub runs them in UTC, a
+    # Pacific window drifts an hour across DST, and something has to give.
     # Anchoring on one offset is exact for eight months and an hour
     # wrong for four -- and wrong in the direction that clips a real
     # working hour. The union is never wrong in that direction; it just
@@ -110,9 +115,10 @@ on:
 #     `gh workflow run auto-rebase-prs.yml`). Recovery path for the
 #     lazy-mergeStateStatus race. Sweeps all eligible PRs.
 #   - schedule -- periodic sweep that picks up whatever the event-driven
-#     triggers missed; every tick runs every pass. Ticks hourly through
-#     Pacific weekday business hours and once a day on the weekend, to
-#     save runs (see the `on: schedule:` block). Sweeps all eligible PRs.
+#     triggers missed; every tick runs every pass. The default schedule
+#     ticks hourly through Pacific weekday business hours and once a day
+#     on the weekend, to save runs (see the `on: schedule:` block).
+#     Sweeps all eligible PRs.
 #   - issue_comment (created) -- a collaborator comments `/rebase` on a
 #     PR to rebase just that PR (the generic equivalent of
 #     `@dependabot rebase`). Gated to PR comments from users with write
@@ -395,7 +401,7 @@ jobs:
             # on this repo. Tighten the body match here: require a line
             # that is exactly `/rebase` (allowing surrounding whitespace)
             # so the command quoted inside prose does not fire.
-            if ! printf '%s' "$COMMENT_BODY" | grep -qE '^[[:space:]]*/rebase[[:space:]]*$'; then
+            if ! grep -qE '^[[:space:]]*/rebase[[:space:]]*$' <<< "$COMMENT_BODY"; then
               echo "Comment does not contain a standalone /rebase command; nothing to do."
               exit 0
             fi
@@ -623,7 +629,7 @@ jobs:
           # the ones that need this). The only skips are draft and the
           # `do-not-merge` human escape hatch.
           if [ "$EVENT_NAME" = "issue_comment" ]; then
-            if ! printf '%s' "$COMMENT_BODY" | grep -qE '^[[:space:]]*/rebase[[:space:]]*$'; then
+            if ! grep -qE '^[[:space:]]*/rebase[[:space:]]*$' <<< "$COMMENT_BODY"; then
               echo "No standalone /rebase command; skipping lockfile-regen pass."
               exit 0
             fi
@@ -745,14 +751,17 @@ jobs:
               # npm-only or pnpm-only repo lacks one lockfile name.
               mapfile -t REGEN_FILES < <(git diff --name-only \
                 | grep -E '(^|/)(package-lock\.json|pnpm-lock\.yaml|package\.json)$' || true)
-              # Name each package manager whose lockfile changed.
+              # Name each package manager whose lockfile changed. `grep -q`
+              # reads a here-string, not a pipe: it exits on its match, a
+              # `printf` still writing into a pipe then dies of SIGPIPE, and
+              # `pipefail` turns the match into a miss.
               REGEN_PMS=""
               REGEN_CMDS=""
-              if printf '%s\n' "${REGEN_FILES[@]}" | grep -qE '(^|/)package-lock\.json$'; then
+              if grep -qE '(^|/)package-lock\.json$' <<< "$(printf '%s\n' "${REGEN_FILES[@]}")"; then
                 REGEN_PMS="npm"
                 REGEN_CMDS="npm install --package-lock-only --ignore-scripts"
               fi
-              if printf '%s\n' "${REGEN_FILES[@]}" | grep -qE '(^|/)pnpm-lock\.yaml$'; then
+              if grep -qE '(^|/)pnpm-lock\.yaml$' <<< "$(printf '%s\n' "${REGEN_FILES[@]}")"; then
                 REGEN_PMS="${REGEN_PMS:+$REGEN_PMS and }pnpm"
                 REGEN_CMDS="${REGEN_CMDS:+$REGEN_CMDS and }pnpm install --lockfile-only --ignore-scripts"
               fi
@@ -1039,25 +1048,14 @@ jobs:
           # rebase, the rebased head) as the merge `sha` makes the merge
           # reject (409) if the head moved since -- closing the window
           # between reading the checks and merging.
-          # The changesets Version Packages PR is the one other candidate:
-          # authored by the PR-automation App on changeset-release/main,
-          # with an App-authored head commit. Its diff is checked below,
-          # before any merge, to hold only a version bump (the fifth field
-          # marks it "version").
           mapfile -t CANDIDATES < <(echo "$PRS_JSON" | jq -r '
             .data.repository.pullRequests.nodes[]
             | select(.isDraft == false)
             | select([.labels.nodes[].name] | index("do-not-merge") | not)
-            | (if (.author.login == "dependabot")
-                  and ((.commits.nodes[0].commit.author.user.login // "") == "dependabot[bot]")
-                then "dependabot"
-                elif (.author.login == "thevoskamps-pr-automations")
-                  and (.headRefName == "changeset-release/main")
-                  and ((.commits.nodes[0].commit.author.user.login // "") == "thevoskamps-pr-automations[bot]")
-                then "version"
-                else empty end) as $kind
+            | select(.author.login == "dependabot")
+            | select((.commits.nodes[0].commit.author.user.login // "") == "dependabot[bot]")
             | select((.commits.nodes[0].commit.statusCheckRollup.state // "") == "SUCCESS")
-            | "\(.number)\t\(.headRepositoryOwner.login)\t\(.headRefOid)\t\(.headRefName)\t\($kind)"
+            | "\(.number)\t\(.headRepositoryOwner.login)\t\(.headRefOid)\t\(.headRefName)"
           ')
 
           if [ "${#CANDIDATES[@]}" -eq 0 ]; then
@@ -1070,43 +1068,12 @@ jobs:
             HEAD_OWNER=$(echo "$line" | cut -f2)
             HEAD_OID=$(echo "$line" | cut -f3)
             HEAD_REF=$(echo "$line" | cut -f4)
-            KIND=$(echo "$line" | cut -f5)
 
             # Same-repo only; we cannot merge fork PRs with this token and
             # Dependabot PRs are same-repo anyway.
             if [ "$HEAD_OWNER" != "$OWNER" ]; then
               echo "PR #$PR_NUMBER: skipping (head is a fork: $HEAD_OWNER)"
               continue
-            fi
-
-            # A Version Packages PR merges with review waived only when its
-            # diff is a version bump and nothing else: package.json changes
-            # only its "version" line, CHANGELOG.md changes freely, and
-            # every other file is a removed .changeset/*.md. Anything else
-            # leaves it for a human. A failed read skips just this PR.
-            if [ "$KIND" = "version" ]; then
-              if ! PR_FILES=$(gh api "repos/${OWNER}/${NAME}/pulls/${PR_NUMBER}/files" --paginate --slurp); then
-                echo "PR #$PR_NUMBER: could not list files (transient API error); leaving for the next sweep."
-                continue
-              fi
-              VERSION_ONLY=$(echo "$PR_FILES" | jq '
-                [ .[][]
-                  | if .filename == "CHANGELOG.md" then true
-                    elif .filename == "package.json" then
-                      (.status == "modified")
-                      and ((.patch // "") | split("\n")
-                        | map(select(test("^[-+]") and (test("^(\\+\\+\\+|---)") | not)))
-                        | (length == 2)
-                          and all(test("^[-+]\\s*\"version\": \"[0-9]+\\.[0-9]+\\.[0-9]+\",?$")))
-                    elif (.filename | test("^\\.changeset/[^/]+\\.md$")) then
-                      .status == "removed"
-                    else false end ]
-                | (length > 0) and all')
-              if [ "$VERSION_ONLY" != "true" ]; then
-                echo "PR #$PR_NUMBER: Version Packages PR changes more than the version bump; leaving for a human."
-                continue
-              fi
-              echo "PR #$PR_NUMBER: Version Packages PR diff is a version bump only."
             fi
 
             # A fetch failure here must NOT be swallowed: the ancestry test
@@ -1150,18 +1117,21 @@ jobs:
             # integration_id must equal the required integration_id, unless
             # the required check left it unpinned (empty), in which case any
             # integration -- including a StatusContext -- may satisfy it.
+            # `grep -q` reads a here-string, not a pipe: under `pipefail`, a
+            # writer killed by SIGPIPE when `grep` exits on its match would
+            # report a green check as missing.
             MISSING=""
             while IFS=$'\t' read -r req_ctx req_int; do
               [ -n "$req_ctx" ] || continue
               if [ -n "$req_int" ]; then
                 want="${req_ctx}"$'\t'"${req_int}"
-                if ! printf '%s\n' "$GREEN_CHECKS" | grep -qxF "$want"; then
+                if ! grep -qxF "$want" <<< "$GREEN_CHECKS"; then
                   MISSING="${MISSING}${req_ctx}@${req_int} "
                 fi
               else
                 # Unpinned required check: match the context regardless of
                 # the green check's integration_id.
-                if ! printf '%s\n' "$GREEN_CHECKS" | cut -f1 | grep -qxF "$req_ctx"; then
+                if ! grep -qxF "$req_ctx" <<< "$(cut -f1 <<< "$GREEN_CHECKS")"; then
                   MISSING="${MISSING}${req_ctx} "
                 fi
               fi
