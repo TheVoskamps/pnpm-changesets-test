@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "devDependencies": {
-    "@changesets/cli": "3.1.0"
+    "@changesets/cli": "3.2.0"
   },
   "engines": {
     "node": ">=22"
