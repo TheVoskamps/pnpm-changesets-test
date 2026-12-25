@@ -15,6 +15,10 @@
 #     covers them on main instead.
 #   - The changesets Version Packages PR (branch changeset-release/main,
 #     opened by the App), which consumes changesets rather than adding one.
+#   - The gh-repo-config converger's pull requests (branch
+#     gh-repo-config/converge, opened by its App): the sweep merges only a
+#     head it pushed itself, so it force-pushes over a commit added here
+#     and the pull request never merges. They add no version bump.
 #
 # A pull request from a fork, which the App cannot push to, fails instead.
 name: changeset-check
@@ -38,7 +42,9 @@ jobs:
     if: >-
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       !(github.event.pull_request.head.ref == 'changeset-release/main' &&
-        github.event.pull_request.user.login == 'thevoskamps-pr-automations[bot]')
+        github.event.pull_request.user.login == 'thevoskamps-pr-automations[bot]') &&
+      !(github.event.pull_request.head.ref == 'gh-repo-config/converge' &&
+        github.event.pull_request.user.login == 'thevoskamps-repo-config-converger[bot]')
     runs-on: ubuntu-latest
     permissions:
       contents: read
