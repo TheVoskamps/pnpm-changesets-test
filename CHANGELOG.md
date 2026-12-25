@@ -1,5 +1,12 @@
 # pnpm-changesets-test
 
+## 0.1.1
+
+### Patch Changes
+
+- 7995ff0: Converge repo configuration
+- 42507d5: Skip the converger's pull requests in changeset-check
+
 ## 0.1.0
 
 ### Minor Changes
