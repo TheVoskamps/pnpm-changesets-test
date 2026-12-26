@@ -1,5 +1,11 @@
 # pnpm-changesets-test
 
+## 0.1.2
+
+### Patch Changes
+
+- a157707: Pin changesets/action back to v2.1.2 for a Dependabot test
+
 ## 0.1.1
 
 ### Patch Changes
